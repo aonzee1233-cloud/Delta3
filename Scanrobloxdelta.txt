@@ -1,0 +1,984 @@
+-- ============================================================
+-- ค่าที่ปรับได้ (แก้เฉพาะตรงนี้)
+-- ============================================================
+local PC_IP = "10.40.9.205"         -- IP คอม (ถ้าเปลี่ยน Wi-Fi/Hotspot ให้แก้ตามหน้าจอ Python)
+local PC_PORT = 8765                -- ต้องตรงกับ PORT ใน pc_receiver.py
+local ENABLE_MODULE_DUMP = true     -- true = ดึงตารางข้อมูลจาก ModuleScript
+local MAX_MODULES = 60              -- จำนวน ModuleScript สูงสุดที่ดึง
+local ENABLE_DECOMPILE = true       -- true = ถอดโค้ดสคริปต์ฝั่ง Client ทั้งหมด
+local MAX_DECOMPILE = 150           -- จำนวนสคริปต์สูงสุดที่จะถอดโค้ด
+
+-- ตั้งค่าโหมดดักเก็บตอนเล่นจริง (ทำงานอัตโนมัติหลังสแกน 10 ส่วนเสร็จ)
+local SPY_SECONDS = 30              -- ระยะเวลาดักเก็บ (วินาที) ปรับเพิ่มได้ เช่น 45 หรือ 60
+local SPY_OUTGOING_REMOTES = true   -- ดัก FireServer / InvokeServer (เราส่งไปเซิร์ฟเวอร์)
+local SPY_INCOMING_REMOTES = true   -- ดัก OnClientEvent (เซิร์ฟเวอร์ส่งกลับมาหาเรา)
+local SPY_DYNAMIC_SPAWNS = true     -- ดักของ/มอน/ดรอปที่เพิ่งเกิดใหม่ และปุ่มที่เรากด
+-- ============================================================
+
+local req = request or http_request or (http and http.request) or (syn and syn.request)
+if type(req) ~= "function" then
+    warn("[SCAN] Delta ไม่มีฟังก์ชัน request/http_request ไม่สามารถส่งข้าม Wi-Fi ได้")
+    return
+end
+
+local BASE_URL = string.format("http://%s:%d", PC_IP, PC_PORT)
+local StarterGui = game:GetService("StarterGui")
+
+local function notify(title, text, duration)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title = tostring(title),
+            Text = tostring(text),
+            Duration = duration or 5
+        })
+    end)
+end
+
+-- ทดสอบเชื่อมต่อกับคอมก่อนเริ่มสแกน
+print("[SCAN] กำลังเชื่อมต่อคอมที่ " .. BASE_URL .. " ...")
+local okPing, resPing = pcall(req, { Url = BASE_URL .. "/ping", Method = "GET" })
+if not okPing or not resPing or (resPing.StatusCode ~= 200 and not resPing.Success) then
+    warn("[SCAN] เชื่อมต่อคอมไม่สำเร็จ! เช็ค 4 อย่างนี้:")
+    warn("1. รันไฟล์ pc_receiver.py บนคอมค้างไว้อยู่ไหม")
+    warn("2. PC_IP ตรงกับเลข IP ล่าสุดบนคอมไหม")
+    warn("3. มือถือกับคอมต่อ Wi-Fi/Hotspot วงเดียวกันไหม (ถ้า Wi-Fi วิทยาลัยบล็อก ให้ใช้ Hotspot มือถือแทน)")
+    warn("4. Windows Firewall บล็อก Python หรือเปล่า")
+    notify("Scan Error", "เชื่อมต่อคอมไม่สำเร็จ เช็ค IP หรือ Wi-Fi", 6)
+    return
+end
+print("[SCAN] เชื่อมต่อคอมสำเร็จ! เริ่มสแกนแมพ...")
+notify("Roblox Scanner", "เชื่อมต่อคอมสำเร็จ กำลังเริ่มสแกน 1/11...", 4)
+
+local CollectionService = game:GetService("CollectionService")
+local Players = game:GetService("Players")
+local MPS = game:GetService("MarketplaceService")
+local lp = Players.LocalPlayer
+
+-- ตั้งชื่อโฟลเดอร์ตามชื่อเกม + PlaceId
+local okGameInfo, gameInfo = pcall(function() return MPS:GetProductInfo(game.PlaceId) end)
+local gameName = (okGameInfo and gameInfo and gameInfo.Name) or "UnknownGame"
+local safeGameName = gameName:gsub("[^%w_%-]", "_"):gsub("_+", "_"):sub(1, 45)
+if safeGameName == "" then safeGameName = "Game" end
+local GAME_FOLDER = string.format("%s_%d", safeGameName, game.PlaceId)
+
+local function safeFile(str)
+    local s = tostring(str or "unnamed"):gsub("[^%w_%-]", "_"):gsub("_+", "_"):sub(1, 50)
+    return s ~= "" and s or "unnamed"
+end
+
+-- ส่งไฟล์ไปคอม (แบ่งก้อนอัตโนมัติถ้าไฟล์ใหญ่กว่า 180KB)
+local CHUNK_LIMIT = 180000
+local function sendFile(relPath, content)
+    content = tostring(content or "")
+    local len = #content
+    local totalParts = math.max(1, math.ceil(len / CHUNK_LIMIT))
+    for i = 1, totalParts do
+        local s = (i - 1) * CHUNK_LIMIT + 1
+        local e = i * CHUNK_LIMIT
+        local part = string.sub(content, s, e)
+        local mode = (i == 1) and "write" or "append"
+        local sent = false
+        for _ = 1, 2 do
+            local ok, res = pcall(req, {
+                Url = BASE_URL .. "/save",
+                Method = "POST",
+                Headers = {
+                    ["Content-Type"] = "text/plain; charset=utf-8",
+                    ["X-Game-Folder"] = GAME_FOLDER,
+                    ["X-File-Path"] = relPath,
+                    ["X-Mode"] = mode
+                },
+                Body = part
+            })
+            if ok and res and (res.StatusCode == 200 or res.Success) then
+                sent = true
+                break
+            end
+            task.wait(0.2)
+        end
+        if not sent then
+            warn("[SCAN] ส่งไฟล์ไม่สำเร็จ: " .. relPath .. " (part " .. i .. ")")
+        end
+    end
+end
+
+-- ยูทิลิตี้อ่านข้อมูล
+local U = {}
+function U.safeName(str)
+    if str:match("^[%a_][%w_]*$") then return "." .. str end
+    return string.format("[%q]", str)
+end
+
+function U.path(inst)
+    if not inst then return "nil" end
+    local ok, res = pcall(function()
+        if inst == game then return "game" end
+        local parts, cur, guard = {}, inst, 0
+        while cur and cur ~= game and guard < 64 do
+            guard = guard + 1
+            local parent = cur.Parent
+            if parent == game then
+                table.insert(parts, 1, string.format("game:GetService(%q)", cur.ClassName))
+                break
+            elseif parent == nil then
+                table.insert(parts, 1, "NIL_ROOT" .. U.safeName(cur.Name))
+                break
+            else
+                table.insert(parts, 1, U.safeName(cur.Name))
+            end
+            cur = parent
+        end
+        return table.concat(parts, "")
+    end)
+    return ok and res or tostring(inst)
+end
+
+function U.fmtVec3(v) return string.format("Vector3.new(%.2f, %.2f, %.2f)", v.X, v.Y, v.Z) end
+function U.fmtCF(cf) local p = cf.Position return string.format("CFrame.new(%.2f, %.2f, %.2f)", p.X, p.Y, p.Z) end
+
+function U.serialize(v, depth, seen)
+    depth = depth or 0
+    seen = seen or {}
+    local t = typeof(v)
+    if t == "nil" then return "nil"
+    elseif t == "boolean" or t == "number" then return tostring(v)
+    elseif t == "string" then
+        if #v > 300 then return string.format("%q --[[len=%d]]", v:sub(1, 300), #v) end
+        return string.format("%q", v)
+    elseif t == "Vector3" then return U.fmtVec3(v)
+    elseif t == "Vector2" then return string.format("Vector2.new(%.2f, %.2f)", v.X, v.Y)
+    elseif t == "CFrame" then return U.fmtCF(v)
+    elseif t == "Color3" then return string.format("Color3.fromRGB(%d,%d,%d)", math.floor(v.R*255), math.floor(v.G*255), math.floor(v.B*255))
+    elseif t == "UDim2" then return string.format("UDim2.new(%.3f,%d,%.3f,%d)", v.X.Scale, v.X.Offset, v.Y.Scale, v.Y.Offset)
+    elseif t == "BrickColor" then return "BrickColor." .. tostring(v)
+    elseif t == "EnumItem" then return tostring(v)
+    elseif t == "Instance" then return "<Instance:" .. v.ClassName .. " " .. U.path(v) .. ">"
+    elseif t == "function" then return "<function>"
+    elseif t == "buffer" then
+        local okLen, bLen = pcall(buffer.len, v)
+        return "<buffer len=" .. tostring(okLen and bLen or "?") .. ">"
+    elseif t == "table" then
+        if seen[v] then return "<CYCLE>" end
+        if depth >= 5 then return "<TABLE_MAX_DEPTH>" end
+        seen[v] = true
+        local out, count = {}, 0
+        local indent = string.rep("  ", depth + 1)
+        local closeIndent = string.rep("  ", depth)
+        for k, val in pairs(v) do
+            count = count + 1
+            if count > 200 then
+                table.insert(out, indent .. "-- [capped at 200 keys]")
+                break
+            end
+            local ks = (type(k) == "string" and k:match("^[%a_][%w_]*$")) and k or ("[" .. U.serialize(k, depth + 1, seen) .. "]")
+            table.insert(out, indent .. ks .. " = " .. U.serialize(val, depth + 1, seen))
+        end
+        seen[v] = nil
+        if #out == 0 then return "{}" end
+        return "{\n" .. table.concat(out, ",\n") .. "\n" .. closeIndent .. "}"
+    else
+        return "<" .. t .. ":" .. tostring(v) .. ">"
+    end
+end
+
+function U.attrs(inst)
+    local ok, a = pcall(function() return inst:GetAttributes() end)
+    if not ok or type(a) ~= "table" then return "" end
+    local parts = {}
+    for k, v in pairs(a) do table.insert(parts, tostring(k) .. "=" .. U.serialize(v, 3)) end
+    if #parts == 0 then return "" end
+    table.sort(parts)
+    return " | Attrs{" .. table.concat(parts, ", ") .. "}"
+end
+
+function U.tags(inst)
+    local ok, t = pcall(function() return CollectionService:GetTags(inst) end)
+    if not ok or type(t) ~= "table" or #t == 0 then return "" end
+    table.sort(t)
+    return " | Tags[" .. table.concat(t, ", ") .. "]"
+end
+
+function U.valStr(inst)
+    if not inst:IsA("ValueBase") then return "" end
+    local ok, v = pcall(function() return inst.Value end)
+    if not ok then return " | Val=<err>" end
+    return " | Val=" .. U.serialize(v, 3)
+end
+
+-- ============================================================
+-- [1/11] ข้อมูลเกม ตัวละคร และความสามารถ Delta
+-- ============================================================
+print("[1/11] กำลังสแกนข้อมูลเกมและตัวรัน...")
+local canDecompile = false
+do
+    local lines = {}
+    local function add(s) table.insert(lines, s) end
+    add("=== GAME METADATA ===")
+    add("GameName: " .. gameName)
+    add("PlaceId: " .. tostring(game.PlaceId))
+    add("GameId: " .. tostring(game.GameId))
+    add("PlaceVersion: " .. tostring(game.PlaceVersion))
+    add("JobId: " .. tostring(game.JobId))
+    add("PlayersCount: " .. tostring(#Players:GetPlayers()))
+
+    add("\n=== WORKSPACE SETTINGS ===")
+    add("StreamingEnabled: " .. tostring(workspace.StreamingEnabled))
+    add("Gravity: " .. tostring(workspace.Gravity))
+    add("FallenPartsDestroyHeight: " .. tostring(workspace.FallenPartsDestroyHeight))
+    add("WorkspaceAttrs: " .. U.attrs(workspace))
+
+    add("\n=== LOCAL PLAYER ===")
+    if lp then
+        add("Name: " .. lp.Name .. " | UserId: " .. tostring(lp.UserId) .. " | Team: " .. tostring(lp.Team))
+        add("PlayerAttrs: " .. U.attrs(lp) .. U.tags(lp))
+        local char = lp.Character
+        if char then
+            add("CharacterPath: " .. U.path(char) .. U.attrs(char) .. U.tags(char))
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            local hrp = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+            if hum then
+                add(string.format("Humanoid: HP=%.1f/%.1f WalkSpeed=%.2f JumpPower=%.2f JumpHeight=%.2f Rig=%s",
+                    hum.Health, hum.MaxHealth, hum.WalkSpeed, hum.JumpPower, hum.JumpHeight, tostring(hum.RigType)))
+            end
+            if hrp then add("RootPart: " .. hrp.Name .. " @ " .. U.fmtCF(hrp.CFrame)) end
+        end
+    end
+
+    add("\n=== EXECUTOR CAPABILITIES ===")
+    local execName = "Unknown"
+    if type(identifyexecutor) == "function" then
+        local ok, n, v = pcall(identifyexecutor)
+        if ok then execName = tostring(n) .. " " .. tostring(v or "") end
+    elseif type(getexecutorname) == "function" then
+        local ok, n = pcall(getexecutorname)
+        if ok then execName = tostring(n) end
+    end
+    add("Executor: " .. execName)
+
+    local env = getfenv()
+    local fnList = {
+        "decompile", "getscriptbytecode", "getgc", "getnilinstances", "getconnections",
+        "firesignal", "fireclickdetector", "fireproximityprompt", "firetouchinterest",
+        "hookmetamethod", "hookfunction", "newcclosure", "getnamecallmethod", "checkcaller",
+        "getconstants", "getupvalues", "getsenv", "sethiddenproperty"
+    }
+    for _, fn in ipairs(fnList) do
+        local ex = (type(env[fn]) == "function") or (type(_G[fn]) == "function")
+        add(string.format("  %-22s : %s", fn, tostring(ex)))
+    end
+
+    add("\n=== DECOMPILE TEST ===")
+    if type(decompile) == "function" then
+        for _, s in ipairs(game:GetDescendants()) do
+            if s:IsA("LocalScript") or s:IsA("ModuleScript") then
+                local ok, out = pcall(decompile, s)
+                canDecompile = (ok and type(out) == "string" and #out > 0)
+                add("Tested: " .. U.path(s) .. " | OK=" .. tostring(canDecompile) .. " | Len=" .. tostring(type(out) == "string" and #out or 0))
+                break
+            end
+        end
+    else
+        add("decompile NOT available")
+    end
+    sendFile("01_game_and_executor_info.txt", table.concat(lines, "\n"))
+end
+
+-- ============================================================
+-- [2/11] โครงสร้าง Services และ Workspace
+-- ============================================================
+print("[2/11] กำลังสแกนโครงสร้าง Workspace...")
+do
+    local lines = {}
+    local function add(s) table.insert(lines, s) end
+    add("=== TOP-LEVEL SERVICES ===")
+    for _, s in ipairs(game:GetChildren()) do
+        local ok, cnt = pcall(function() return #s:GetChildren() end)
+        add(string.format("- %s [%s] (children: %s)", s.Name, s.ClassName, ok and tostring(cnt) or "locked"))
+    end
+
+    add("\n=== WORKSPACE HIERARCHY ===")
+    local visited = 0
+    local function isDeco(inst)
+        if not (inst:IsA("BasePart") or inst:IsA("Texture") or inst:IsA("Decal") or inst:IsA("SpecialMesh") or inst:IsA("SurfaceAppearance") or inst:IsA("Weld") or inst:IsA("WeldConstraint") or inst:IsA("Motor6D") or inst:IsA("Attachment")) then
+            return false
+        end
+        if inst:IsA("Seat") or inst:IsA("VehicleSeat") or inst:IsA("SpawnLocation") then return false end
+        if #inst:GetChildren() > 0 then return false end
+        if U.attrs(inst) ~= "" or U.tags(inst) ~= "" then return false end
+        return true
+    end
+
+    local function walk(inst, depth, maxDepth)
+        visited = visited + 1
+        if visited % 500 == 0 then task.wait() end
+        local indent = string.rep("  ", depth)
+        local extra = U.valStr(inst) .. U.attrs(inst) .. U.tags(inst)
+        if inst:IsA("Model") then
+            local ok, cf = pcall(function() return inst:GetPivot() end)
+            if ok and cf then extra = extra .. " | Pivot=" .. U.fmtVec3(cf.Position) end
+        elseif inst:IsA("BasePart") and (inst:IsA("SpawnLocation") or inst:IsA("Seat") or inst:IsA("VehicleSeat") or depth <= 3) then
+            extra = extra .. " | Pos=" .. U.fmtVec3(inst.Position)
+        end
+        add(string.format("%s%s [%s]%s", indent, inst.Name, inst.ClassName, extra))
+        if depth >= maxDepth then
+            local kc = #inst:GetChildren()
+            if kc > 0 then add(indent .. "  -- [maxDepth; " .. kc .. " children]") end
+            return
+        end
+        local kids = inst:GetChildren()
+        local decoCount, important = 0, {}
+        for _, k in ipairs(kids) do
+            if isDeco(k) then decoCount = decoCount + 1 else table.insert(important, k) end
+        end
+        if decoCount <= 10 then
+            for _, k in ipairs(kids) do walk(k, depth + 1, maxDepth) end
+        else
+            for _, k in ipairs(important) do walk(k, depth + 1, maxDepth) end
+            add(string.format("%s  -- [Collapsed %d decorative leaf parts]", indent, decoCount))
+        end
+    end
+
+    for _, ch in ipairs(workspace:GetChildren()) do walk(ch, 0, 8) end
+    sendFile("02_services_and_workspace.txt", table.concat(lines, "\n"))
+end
+
+-- ============================================================
+-- [3/11] โครงสร้าง ReplicatedStorage และ Services อื่นๆ
+-- ============================================================
+print("[3/11] กำลังสแกน ReplicatedStorage และ Services...")
+do
+    local lines, visited = {}, 0
+    local function add(s) table.insert(lines, s) end
+    local function walk(inst, depth)
+        visited = visited + 1
+        if visited % 500 == 0 then task.wait() end
+        local indent = string.rep("  ", depth)
+        local extra = U.valStr(inst) .. U.attrs(inst) .. U.tags(inst)
+        if inst:IsA("Script") then
+            local ok, rc = pcall(function() return tostring(inst.RunContext) end)
+            if ok then extra = extra .. " | RunContext=" .. rc end
+        end
+        add(string.format("%s%s [%s]%s", indent, inst.Name, inst.ClassName, extra))
+        if depth >= 12 then return end
+        for _, ch in ipairs(inst:GetChildren()) do walk(ch, depth + 1) end
+    end
+
+    for _, svcName in ipairs({"ReplicatedStorage", "ReplicatedFirst", "Teams", "StarterPack", "StarterPlayer", "StarterGui", "Lighting"}) do
+        local ok, svc = pcall(function() return game:GetService(svcName) end)
+        add("\n=== SERVICE: " .. svcName .. " ===")
+        if ok and svc then
+            for _, ch in ipairs(svc:GetChildren()) do walk(ch, 0) end
+        end
+    end
+    sendFile("03_replicated_and_static_services.txt", table.concat(lines, "\n"))
+end
+
+-- ============================================================
+-- [4/11] RemoteEvents / RemoteFunctions / Bindables / Frameworks
+-- ============================================================
+print("[4/11] กำลังสแกน Remotes และ Frameworks...")
+local discoveredIncomingRemotes = {}
+do
+    local lines = {}
+    local function add(s) table.insert(lines, s) end
+    local netClasses = { RemoteEvent=true, RemoteFunction=true, UnreliableRemoteEvent=true, BindableEvent=true, BindableFunction=true }
+    local fwKeys = {"knit","bytenet","blink","warp","bridgenet","fastnet","red","zap","replica","profileservice","cmdr","fusion","roact","react","nevermore"}
+    local found, frameworks = {}, {}
+
+    for i, inst in ipairs(game:GetDescendants()) do
+        if i % 1000 == 0 then task.wait() end
+        local ok, cls = pcall(function() return inst.ClassName end)
+        if ok then
+            if netClasses[cls] then
+                table.insert(found, {inst = inst, src = "GAME"})
+                if cls == "RemoteEvent" or cls == "UnreliableRemoteEvent" then
+                    table.insert(discoveredIncomingRemotes, inst)
+                end
+            end
+            local ln = string.lower(inst.Name)
+            for _, kw in ipairs(fwKeys) do
+                if (ln == kw or ln:find(kw, 1, true)) and (inst:IsA("Folder") or inst:IsA("ModuleScript")) then
+                    frameworks[kw .. " -> " .. U.path(inst)] = true
+                end
+            end
+        end
+    end
+    if type(getnilinstances) == "function" then
+        local okN, nils = pcall(getnilinstances)
+        if okN and type(nils) == "table" then
+            for _, inst in ipairs(nils) do
+                local ok, cls = pcall(function() return inst.ClassName end)
+                if ok and netClasses[cls] then
+                    table.insert(found, {inst = inst, src = "NIL"})
+                    if cls == "RemoteEvent" or cls == "UnreliableRemoteEvent" then
+                        table.insert(discoveredIncomingRemotes, inst)
+                    end
+                end
+            end
+        end
+    end
+
+    add("=== FRAMEWORKS ===")
+    local fwList = {}
+    for k in pairs(frameworks) do table.insert(fwList, k) end
+    table.sort(fwList)
+    for _, f in ipairs(fwList) do add("  - " .. f) end
+
+    add("\n=== ALL REMOTES & BINDABLES (" .. #found .. ") ===")
+    table.sort(found, function(a, b) return U.path(a.inst) < U.path(b.inst) end)
+    for idx, e in ipairs(found) do
+        local inst = e.inst
+        local cInfo = ""
+        if type(getconnections) == "function" then
+            local sig = (inst:IsA("RemoteEvent") or inst:IsA("UnreliableRemoteEvent")) and inst.OnClientEvent or (inst:IsA("BindableEvent") and inst.Event or nil)
+            if sig then
+                local okC, conns = pcall(getconnections, sig)
+                if okC and type(conns) == "table" then cInfo = " | ClientConns=" .. #conns end
+            end
+        end
+        add(string.format("%d. [%s][%s] %s%s%s%s", idx, e.src, inst.ClassName, U.path(inst), cInfo, U.attrs(inst), U.tags(inst)))
+    end
+    sendFile("04_remotes_and_bindables.txt", table.concat(lines, "\n"))
+end
+
+-- ============================================================
+-- [5/11] จุดโต้ตอบทั้งหมดและพิกัด (Prompts / Clicks / Touches / Seats / Spawns)
+-- ============================================================
+print("[5/11] กำลังสแกนจุดโต้ตอบและพิกัด...")
+do
+    local lines = {}
+    local function add(s) table.insert(lines, s) end
+    local prompts, clicks, touches, seats, spawns = {}, {}, {}, {}, {}
+
+    local function getPos(inst)
+        local cur = inst
+        for _ = 1, 6 do
+            if not cur or cur == workspace then break end
+            if cur:IsA("BasePart") then return U.fmtVec3(cur.Position) end
+            if cur:IsA("Model") then
+                local ok, cf = pcall(function() return cur:GetPivot() end)
+                if ok and cf then return U.fmtVec3(cf.Position) end
+            end
+            cur = cur.Parent
+        end
+        return "unknown"
+    end
+
+    for i, inst in ipairs(workspace:GetDescendants()) do
+        if i % 1000 == 0 then task.wait() end
+        if inst:IsA("ProximityPrompt") then
+            table.insert(prompts, string.format("%s | Action=%q | Obj=%q | Hold=%.2f | Dist=%.1f | Enabled=%s | Pos=%s%s",
+                U.path(inst), inst.ActionText, inst.ObjectText, inst.HoldDuration, inst.MaxActivationDistance, tostring(inst.Enabled), getPos(inst.Parent), U.attrs(inst)))
+        elseif inst:IsA("ClickDetector") then
+            table.insert(clicks, string.format("%s | Dist=%.1f | Pos=%s%s", U.path(inst), inst.MaxActivationDistance, getPos(inst.Parent), U.attrs(inst)))
+        elseif inst:IsA("TouchTransmitter") and inst.Parent and inst.Parent:IsA("BasePart") then
+            local p = inst.Parent
+            table.insert(touches, string.format("%s | Size=%s | Pos=%s%s%s", U.path(p), U.fmtVec3(p.Size), U.fmtVec3(p.Position), U.attrs(p), U.tags(p)))
+        elseif inst:IsA("Seat") or inst:IsA("VehicleSeat") then
+            table.insert(seats, string.format("[%s] %s | Pos=%s", inst.ClassName, U.path(inst), U.fmtVec3(inst.Position)))
+        elseif inst:IsA("SpawnLocation") then
+            table.insert(spawns, string.format("%s | Pos=%s | Team=%s", U.path(inst), U.fmtVec3(inst.Position), tostring(inst.TeamColor)))
+        end
+    end
+
+    table.sort(prompts); table.sort(clicks); table.sort(touches); table.sort(seats); table.sort(spawns)
+    add("=== PROXIMITY PROMPTS (" .. #prompts .. ") ===")
+    for i, v in ipairs(prompts) do add(i .. ". " .. v) end
+    add("\n=== CLICK DETECTORS (" .. #clicks .. ") ===")
+    for i, v in ipairs(clicks) do add(i .. ". " .. v) end
+    add("\n=== TOUCH PARTS (" .. #touches .. ") ===")
+    for i, v in ipairs(touches) do add(i .. ". " .. v) end
+    add("\n=== SEATS (" .. #seats .. ") ===")
+    for i, v in ipairs(seats) do add(i .. ". " .. v) end
+    add("\n=== SPAWN LOCATIONS (" .. #spawns .. ") ===")
+    for i, v in ipairs(spawns) do add(i .. ". " .. v) end
+    sendFile("05_interactables_and_positions.txt", table.concat(lines, "\n"))
+end
+
+-- ============================================================
+-- [6/11] NPCs / มอนสเตอร์ / CollectionService Tags / Tools
+-- ============================================================
+print("[6/11] กำลังสแกน NPC, มอน, Tags และ Tools...")
+do
+    local lines = {}
+    local function add(s) table.insert(lines, s) end
+    add("=== HUMANOIDS IN WORKSPACE ===")
+    local hc = 0
+    for _, inst in ipairs(workspace:GetDescendants()) do
+        if inst:IsA("Humanoid") then
+            hc = hc + 1
+            local m = inst.Parent
+            local isPlr = Players:GetPlayerFromCharacter(m) ~= nil
+            local pos = "unknown"
+            if m and m:IsA("Model") then
+                local ok, cf = pcall(function() return m:GetPivot() end)
+                if ok and cf then pos = U.fmtVec3(cf.Position) end
+            end
+            local root = m and (m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart)
+            add(string.format("%d. %s | Player=%s | HP=%.1f/%.1f | Root=%s | Pos=%s%s%s",
+                hc, U.path(m or inst), tostring(isPlr), inst.Health, inst.MaxHealth, root and root.Name or "nil", pos, m and U.attrs(m) or "", m and U.tags(m) or ""))
+            if m and not isPlr then
+                for _, ch in ipairs(m:GetChildren()) do
+                    if ch:IsA("ValueBase") or ch:IsA("Folder") or ch:IsA("Configuration") then
+                        add("   - " .. ch.Name .. " [" .. ch.ClassName .. "]" .. U.valStr(ch) .. U.attrs(ch))
+                    end
+                end
+            end
+        end
+    end
+
+    add("\n=== COLLECTIONSERVICE TAGS ===")
+    local okT, allTags = pcall(function() return CollectionService:GetAllTags() end)
+    if okT and type(allTags) == "table" then
+        table.sort(allTags)
+        for _, tag in ipairs(allTags) do
+            local tagged = CollectionService:GetTagged(tag)
+            add(string.format("\n[TAG: %q] (Count: %d)", tag, #tagged))
+            for i = 1, math.min(#tagged, 40) do
+                local obj = tagged[i]
+                local pos = ""
+                if obj:IsA("BasePart") then pos = " | Pos=" .. U.fmtVec3(obj.Position)
+                elseif obj:IsA("Model") then
+                    local ok, cf = pcall(function() return obj:GetPivot() end)
+                    if ok and cf then pos = " | Pivot=" .. U.fmtVec3(cf.Position) end
+                end
+                add(string.format("  - [%s] %s%s%s", obj.ClassName, U.path(obj), pos, U.attrs(obj)))
+            end
+            if #tagged > 40 then add("  -- [+" .. (#tagged - 40) .. " more]") end
+        end
+    end
+
+    add("\n=== ALL TOOLS ===")
+    local tc = 0
+    for _, root in ipairs({ lp and lp:FindFirstChild("Backpack"), lp and lp.Character, game:GetService("StarterPack"), game:GetService("ReplicatedStorage"), workspace }) do
+        if root then
+            for _, inst in ipairs(root:GetDescendants()) do
+                if inst:IsA("Tool") then
+                    tc = tc + 1
+                    add(string.format("%d. %s | Tip=%q%s%s", tc, U.path(inst), inst.ToolTip, U.attrs(inst), U.tags(inst)))
+                end
+            end
+        end
+    end
+    sendFile("06_entities_tags_and_tools.txt", table.concat(lines, "\n"))
+end
+
+-- ============================================================
+-- [7/11] ข้อมูลผู้เล่นและโครงสร้าง PlayerGui
+-- ============================================================
+print("[7/11] กำลังสแกนข้อมูลผู้เล่นและ UI...")
+do
+    local lines, visited = {}, 0
+    local function add(s) table.insert(lines, s) end
+    local function walkData(inst, depth)
+        visited = visited + 1
+        if visited % 500 == 0 then task.wait() end
+        add(string.rep("  ", depth) .. inst.Name .. " [" .. inst.ClassName .. "]" .. U.valStr(inst) .. U.attrs(inst))
+        if depth >= 10 then return end
+        for _, ch in ipairs(inst:GetChildren()) do walkData(ch, depth + 1) end
+    end
+
+    add("=== LOCALPLAYER DATA ===")
+    if lp then
+        for _, ch in ipairs(lp:GetChildren()) do
+            if ch.Name ~= "PlayerGui" and ch.Name ~= "PlayerScripts" and ch.Name ~= "Backpack" then
+                walkData(ch, 0)
+            end
+        end
+    end
+
+    add("\n=== PLAYERGUI ===")
+    local skipUi = { UICorner=true, UIStroke=true, UIGradient=true, UIAspectRatioConstraint=true, UIPadding=true, UIScale=true }
+    local function walkGui(inst, depth)
+        visited = visited + 1
+        if visited % 500 == 0 then task.wait() end
+        local info = {}
+        if inst:IsA("LayerCollector") then table.insert(info, "Enabled=" .. tostring(inst.Enabled)) end
+        if inst:IsA("GuiObject") then table.insert(info, "Vis=" .. tostring(inst.Visible)) end
+        if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
+            local okT, txt = pcall(function() return inst.Text end)
+            if okT and type(txt) == "string" then
+                txt = txt:gsub("\n", "\\n"):sub(1, 120)
+                table.insert(info, string.format("Text=%q", txt))
+            end
+        end
+        if inst:IsA("GuiButton") and type(getconnections) == "function" then
+            local ok1, c1 = pcall(getconnections, inst.MouseButton1Click)
+            local ok2, c2 = pcall(getconnections, inst.Activated)
+            local n1 = (ok1 and type(c1) == "table") and #c1 or 0
+            local n2 = (ok2 and type(c2) == "table") and #c2 or 0
+            if n1 + n2 > 0 then table.insert(info, string.format("Clicks=%d/Act=%d", n1, n2)) end
+        end
+        local extra = (#info > 0 and (" | " .. table.concat(info, " | ")) or "") .. U.valStr(inst) .. U.attrs(inst)
+        add(string.rep("  ", depth) .. inst.Name .. " [" .. inst.ClassName .. "]" .. extra)
+        if depth >= 12 then return end
+        for _, ch in ipairs(inst:GetChildren()) do
+            if not skipUi[ch.ClassName] then walkGui(ch, depth + 1) end
+        end
+    end
+
+    if lp and lp:FindFirstChild("PlayerGui") then
+        for _, g in ipairs(lp.PlayerGui:GetChildren()) do walkGui(g, 0) end
+    end
+    sendFile("07_player_data_and_gui.txt", table.concat(lines, "\n"))
+end
+
+-- ============================================================
+-- [8/11] สารบัญสคริปต์ทั้งหมด + ดึงข้อมูล ModuleScript ที่ปลอดภัย
+-- ============================================================
+print("[8/11] กำลังสร้างสารบัญสคริปต์และดึงตารางข้อมูล ModuleScript...")
+local allScripts = {}
+do
+    local corePats = { "PlayerModule", "CameraModule", "ControlModule", "RbxCharacterSounds", "ChatScript", "BubbleChat", "Freecam", "AtomicBinding", "ChatModules" }
+    local function isCore(p)
+        for _, pat in ipairs(corePats) do if p:find(pat, 1, true) then return true end end
+        return false
+    end
+
+    local function collect(list, tag)
+        for i, inst in ipairs(list) do
+            if i % 1000 == 0 then task.wait() end
+            local ok, isS = pcall(function() return inst:IsA("LocalScript") or inst:IsA("ModuleScript") or inst:IsA("Script") end)
+            if ok and isS then
+                local p = U.path(inst)
+                local rc = "-"
+                if inst:IsA("Script") then
+                    local okR, r = pcall(function() return tostring(inst.RunContext) end)
+                    if okR then rc = r end
+                end
+                table.insert(allScripts, { inst=inst, path=p, class=inst.ClassName, rc=rc, src=tag, core=isCore(p) })
+            end
+        end
+    end
+
+    collect(game:GetDescendants(), "GAME")
+    if type(getnilinstances) == "function" then
+        local okN, nils = pcall(getnilinstances)
+        if okN and type(nils) == "table" then collect(nils, "NIL") end
+    end
+    table.sort(allScripts, function(a, b) return a.path < b.path end)
+
+    local idxLines = { "=== SCRIPT INDEX (" .. #allScripts .. ") ===" }
+    for i, s in ipairs(allScripts) do
+        table.insert(idxLines, string.format("%04d | %s | %s | %s | %s | %s", i, s.src, s.class, s.rc, s.core and "CORE" or "GAME", s.path))
+    end
+    sendFile("08_script_index.txt", table.concat(idxLines, "\n"))
+
+    if ENABLE_MODULE_DUMP then
+        local badWords = { "main","init","client","server","loader","bootstrap","controller","handler","manager","service","anticheat","security","ban","kick","runner","knit","replica","profile","cmdr","fusion","roact","react","spring","signal","promise","trove","janitor","maid","bridge","bytenet","blink","warp","zap" }
+        local goodWords = { "data","config","info","stat","item","weapon","tool","enem","mob","npc","quest","shop","store","pet","egg","area","zone","world","island","upgrade","skill","abilit","drop","loot","reward","recipe","code","remote","enum","const","setting","table","database","catalog","rarity","boss","craft","fish","ore","crop","seed","fruit","unit","tower","card","class","spell","potion","aura","gear","armor","crate","chest","map","stage","wave","level","rank","buff","enchant" }
+
+        local dumped = 0
+        for i, s in ipairs(allScripts) do
+            if dumped >= MAX_MODULES then break end
+            if not s.core and s.class == "ModuleScript" and (s.path:find("ReplicatedStorage", 1, true) or s.path:find("ReplicatedFirst", 1, true)) then
+                local lpth = string.lower(s.path)
+                local blocked = false
+                for _, bw in ipairs(badWords) do if lpth:find(bw, 1, true) then blocked = true break end end
+                local matched = false
+                if not blocked then
+                    for _, gw in ipairs(goodWords) do if lpth:find(gw, 1, true) then matched = true break end end
+                end
+                if matched then
+                    dumped = dumped + 1
+                    local okReq, res = pcall(require, s.inst)
+                    local body = "-- MODULE: " .. s.path .. "\n-- REQUIRE_OK: " .. tostring(okReq) .. "\n\n"
+                    body = body .. (okReq and U.serialize(res, 0) or ("ERROR: " .. tostring(res)))
+                    sendFile(string.format("08_modules/%04d_%s.txt", i, safeFile(s.inst.Name)), body)
+                    task.wait(0.03)
+                end
+            end
+        end
+        print("[8/11] ดึงตาราง ModuleScript สำเร็จ " .. dumped .. " ไฟล์")
+    end
+end
+
+-- ============================================================
+-- [9/11] ถอดโค้ดสคริปต์ฝั่ง Client (หรือดึงค่าคงที่สำรอง)
+-- ============================================================
+print("[9/11] กำลังถอดโค้ดสคริปต์...")
+do
+    local libSkip = { promise=true, signal=true, trove=true, janitor=true, maid=true, fusion=true, roact=true, react=true, cmdr=true, spring=true, flipper=true, sift=true, llama=true, tableutil=true, symbol=true, option=true, timer=true }
+    local dLines = { "=== DECOMPILE INDEX ===" }
+
+    if ENABLE_DECOMPILE and canDecompile then
+        local done = 0
+        for i, s in ipairs(allScripts) do
+            if s.core then
+                table.insert(dLines, string.format("%04d | SKIPPED_CORE | %s", i, s.path))
+            elseif s.class == "Script" and not s.rc:find("Client", 1, true) then
+                table.insert(dLines, string.format("%04d | SKIPPED_SERVER | %s", i, s.path))
+            elseif libSkip[string.lower(s.inst.Name)] then
+                table.insert(dLines, string.format("%04d | SKIPPED_LIBRARY | %s", i, s.path))
+            elseif done >= MAX_DECOMPILE then
+                table.insert(dLines, string.format("%04d | SKIPPED_LIMIT | %s", i, s.path))
+            else
+                done = done + 1
+                local okD, src = pcall(decompile, s.inst)
+                local fname = string.format("09_decompiled_scripts/%04d_%s.lua", i, safeFile(s.inst.Name))
+                if okD and type(src) == "string" and #src > 0 then
+                    sendFile(fname, "-- PATH: " .. s.path .. "\n-- CLASS: " .. s.class .. "\n\n" .. src)
+                    table.insert(dLines, string.format("%04d | OK | %d chars | %s | %s", i, #src, fname, s.path))
+                else
+                    table.insert(dLines, string.format("%04d | EMPTY_OR_ERR | %s | %s", i, tostring(src), s.path))
+                end
+                if done % 10 == 0 then print("[9/11] ถอดโค้ดไปแล้ว " .. done .. " ไฟล์...") end
+                task.wait(0.05)
+            end
+        end
+    else
+        table.insert(dLines, "Decompile disabled or unavailable; running GC constant fallback.")
+        if type(getgc) == "function" and type(getconstants) == "function" then
+            local okGC, gc = pcall(getgc, false)
+            if okGC and type(gc) == "table" then
+                local bySrc = {}
+                for i, v in ipairs(gc) do
+                    if i % 2000 == 0 then task.wait() end
+                    if type(v) == "function" and (type(islclosure) ~= "function" or islclosure(v)) then
+                        local src = "unknown"
+                        if debug and type(debug.info) == "function" then
+                            local okI, inf = pcall(debug.info, v, "s")
+                            if okI and inf then src = tostring(inf) end
+                        end
+                        if not src:find("PlayerModule", 1, true) and not src:find("CoreGui", 1, true) then
+                            local okC, cs = pcall(getconstants, v)
+                            if okC and type(cs) == "table" then
+                                bySrc[src] = bySrc[src] or {}
+                                for _, c in pairs(cs) do
+                                    if type(c) == "string" and #c >= 2 and #c <= 120 then bySrc[src][c] = true end
+                                end
+                            end
+                        end
+                    end
+                end
+                local out, srcs = {}, {}
+                for k in pairs(bySrc) do table.insert(srcs, k) end
+                table.sort(srcs)
+                for _, s in ipairs(srcs) do
+                    local arr = {}
+                    for k in pairs(bySrc[s]) do table.insert(arr, k) end
+                    table.sort(arr)
+                    if #arr > 0 then
+                        table.insert(out, "\n--- " .. s .. " (" .. #arr .. ") ---")
+                        table.insert(out, table.concat(arr, " | "))
+                    end
+                end
+                sendFile("09_decompiled_scripts/FALLBACK_CONSTANTS.txt", table.concat(out, "\n"))
+            end
+        end
+    end
+    sendFile("09_decompile_index.txt", table.concat(dLines, "\n"))
+end
+
+-- ============================================================
+-- [10/11] ตรวจจุดดักจับ Anti-Cheat และตารางข้อมูลในแรม (GC)
+-- ============================================================
+print("[10/11] กำลังสแกน Anti-Cheat และตารางข้อมูลในแรม...")
+do
+    local lines = {}
+    local function add(s) table.insert(lines, s) end
+    add("=== ANTI-CHEAT SIGNAL CHECKS ===")
+    if type(getconnections) == "function" and lp and lp.Character then
+        local hum = lp.Character:FindFirstChildOfClass("Humanoid")
+        local hrp = lp.Character:FindFirstChild("HumanoidRootPart")
+        local checks = {
+            { "Workspace.DescendantAdded", workspace.DescendantAdded },
+            { "LogService.MessageOut", game:GetService("LogService").MessageOut },
+            { "ScriptContext.Error", game:GetService("ScriptContext").Error }
+        }
+        if hum then
+            table.insert(checks, { "Humanoid.WalkSpeed", hum:GetPropertyChangedSignal("WalkSpeed") })
+            table.insert(checks, { "Humanoid.JumpPower", hum:GetPropertyChangedSignal("JumpPower") })
+            table.insert(checks, { "Humanoid.StateChanged", hum.StateChanged })
+        end
+        if hrp then
+            table.insert(checks, { "HRP.CFrame", hrp:GetPropertyChangedSignal("CFrame") })
+            table.insert(checks, { "HRP.Velocity", hrp:GetPropertyChangedSignal("AssemblyLinearVelocity") })
+        end
+        for _, item in ipairs(checks) do
+            local ok, conns = pcall(getconnections, item[2])
+            if ok and type(conns) == "table" then
+                add(string.format("- %s : %d connections", item[1], #conns))
+                for idx = 1, math.min(#conns, 8) do
+                    local fsrc = "unknown"
+                    if conns[idx].Function and debug and type(debug.info) == "function" then
+                        local okD, s, l = pcall(debug.info, conns[idx].Function, "sl")
+                        if okD then fsrc = tostring(s) .. ":" .. tostring(l) end
+                    end
+                    add(string.format("    [%d] Enabled=%s Source=%s", idx, tostring(conns[idx].Enabled), fsrc))
+                end
+            end
+        end
+    end
+
+    add("\n=== RUNTIME GC DATA TABLES ===")
+    if type(getgc) == "function" then
+        local okGC, gc = pcall(getgc, true)
+        if okGC and type(gc) == "table" then
+            local keys = { "Coins","Cash","Money","Gold","Gems","Currency","Level","XP","Inventory","Items","Pets","Quests","PlayerData","Data","Stats","Equipped","Weapons","Tools","Remotes","Replica","Profile" }
+            local matched = 0
+            for i, v in ipairs(gc) do
+                if i % 2500 == 0 then task.wait() end
+                if type(v) == "table" and not rawequal(v, _G) and not rawequal(v, U) then
+                    local hits = {}
+                    for _, k in ipairs(keys) do if rawget(v, k) ~= nil then table.insert(hits, k) end end
+                    if #hits >= 2 then
+                        matched = matched + 1
+                        if matched <= 35 then
+                            add(string.format("\n--- GC TABLE #%d (%s) ---", matched, table.concat(hits, ", ")))
+                            add(U.serialize(v, 0))
+                        end
+                    end
+                end
+            end
+            add("\nTotal multi-key GC tables: " .. matched)
+        end
+    end
+    sendFile("10_runtime_and_anticheat.txt", table.concat(lines, "\n"))
+end
+
+-- ============================================================
+-- [11/11] โหมดดักเก็บเรียลไทม์ (Outgoing + Incoming + Spawns + Prompts)
+-- ============================================================
+if SPY_SECONDS > 0 then
+    print(string.format("[11/11] เริ่มดักเก็บ %d วินาที! กดเล่นจริงตอนนี้ได้เลย (ตีมอน/เก็บของ/คุย NPC/ซื้อขาย/ใช้สกิล)", SPY_SECONDS))
+    notify("เริ่มดักเก็บ " .. SPY_SECONDS .. " วิ!", "กดตีมอน เก็บของ คุย NPC ซื้อขาย หรือใช้สกิลตอนนี้เลย", 6)
+
+    local tempConns = {}
+    local inLogs = {}
+    local spawnLogs = {}
+    local startT = os.clock()
+
+    -- 1) ดัก Remote ขาออก (FireServer / InvokeServer)
+    _G.__WIFI_SPY_U = U
+    _G.__WIFI_SPY_OUT = {}
+    _G.__WIFI_SPY_START = startT
+
+    if SPY_OUTGOING_REMOTES and type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
+        _G.__WIFI_SPY_ACTIVE = true
+        if not _G.__WIFI_SPY_OLD_NC then
+            local wrap = (type(newcclosure) == "function") and newcclosure or function(f) return f end
+            local okHook, oldFn = pcall(hookmetamethod, game, "__namecall", wrap(function(self, ...)
+                local method = getnamecallmethod()
+                local isExec = (type(checkcaller) == "function") and checkcaller() or false
+                if _G.__WIFI_SPY_ACTIVE and not isExec and (method == "FireServer" or method == "InvokeServer") then
+                    local args = { ... }
+                    pcall(function()
+                        local logTbl = _G.__WIFI_SPY_OUT
+                        local util = _G.__WIFI_SPY_U
+                        if logTbl and util and #logTbl < 600 then
+                            local dt = os.clock() - (_G.__WIFI_SPY_START or 0)
+                            table.insert(logTbl, string.format("[+%.2fs] %s:%s(%s)",
+                                dt, util.path(self), method, util.serialize(args, 0):gsub("\n", " ")))
+                        end
+                    end)
+                end
+                return _G.__WIFI_SPY_OLD_NC(self, ...)
+            end))
+            if okHook and oldFn then
+                _G.__WIFI_SPY_OLD_NC = oldFn
+            else
+                table.insert(_G.__WIFI_SPY_OUT, "ERROR: hookmetamethod failed: " .. tostring(oldFn))
+            end
+        end
+    else
+        table.insert(_G.__WIFI_SPY_OUT, "Outgoing spy skipped (disabled or hookmetamethod/getnamecallmethod unavailable).")
+    end
+
+    -- 2) ดัก Remote ขาเข้า (OnClientEvent)
+    if SPY_INCOMING_REMOTES then
+        local hookedCount = 0
+        for _, rem in ipairs(discoveredIncomingRemotes) do
+            if hookedCount >= 500 then break end
+            local okConn, conn = pcall(function()
+                return rem.OnClientEvent:Connect(function(...)
+                    if #inLogs >= 400 then return end
+                    local args = { ... }
+                    pcall(function()
+                        local dt = os.clock() - startT
+                        table.insert(inLogs, string.format("[+%.2fs] %s.OnClientEvent(%s)",
+                            dt, U.path(rem), U.serialize(args, 0):gsub("\n", " ")))
+                    end)
+                end)
+            end)
+            if okConn and conn then
+                hookedCount = hookedCount + 1
+                table.insert(tempConns, conn)
+            end
+        end
+        print("[SPY] ผูกตัวดัก OnClientEvent จำนวน " .. hookedCount .. " ตัว")
+    end
+
+    -- 3) ดักวัตถุเกิดใหม่ใน Workspace และปุ่ม ProximityPrompt ที่ถูกกด
+    if SPY_DYNAMIC_SPAWNS then
+        local okW, connW = pcall(function()
+            return workspace.DescendantAdded:Connect(function(inst)
+                if #spawnLogs >= 400 then return end
+                pcall(function()
+                    local isInteresting = inst:IsA("Model") or inst:IsA("Tool") or inst:IsA("Humanoid")
+                        or inst:IsA("ProximityPrompt") or inst:IsA("ClickDetector") or inst:IsA("TouchTransmitter")
+                        or (inst:IsA("BasePart") and (U.attrs(inst) ~= "" or U.tags(inst) ~= ""))
+                    if not isInteresting then return end
+                    local dt = os.clock() - startT
+                    local pos = ""
+                    if inst:IsA("BasePart") then
+                        pos = " | Pos=" .. U.fmtVec3(inst.Position)
+                    elseif inst:IsA("Model") then
+                        local okP, cf = pcall(function() return inst:GetPivot() end)
+                        if okP and cf then pos = " | Pivot=" .. U.fmtVec3(cf.Position) end
+                    end
+                    table.insert(spawnLogs, string.format("[+%.2fs][SPAWN][%s] %s%s%s%s",
+                        dt, inst.ClassName, U.path(inst), pos, U.attrs(inst), U.tags(inst)))
+                end)
+            end)
+        end)
+        if okW and connW then table.insert(tempConns, connW) end
+
+        local okPPS, PPS = pcall(function() return game:GetService("ProximityPromptService") end)
+        if okPPS and PPS then
+            local okP, connP = pcall(function()
+                return PPS.PromptTriggered:Connect(function(prompt, playerWhoTriggered)
+                    if playerWhoTriggered ~= lp or #spawnLogs >= 400 then return end
+                    local dt = os.clock() - startT
+                    table.insert(spawnLogs, string.format("[+%.2fs][PROMPT_USED] %s | Action=%q | Obj=%q",
+                        dt, U.path(prompt), prompt.ActionText, prompt.ObjectText))
+                end)
+            end)
+            if okP and connP then table.insert(tempConns, connP) end
+        end
+    end
+
+    -- นับถอยหลังดักเก็บ
+    for sec = SPY_SECONDS, 1, -1 do
+        if sec % 5 == 0 or sec <= 3 then
+            print("[SPY] กำลังดักเก็บ เหลือเวลา " .. sec .. " วิ...")
+        end
+        if sec == 10 then
+            notify("เหลือเวลาดักเก็บ 10 วิ", "รีบกดสิ่งที่อยากให้เขียนสคริปต์ให้ครบ", 4)
+        end
+        task.wait(1)
+    end
+
+    -- ปิดการดักเก็บและตัดการเชื่อมต่อชั่วคราวทั้งหมด
+    _G.__WIFI_SPY_ACTIVE = false
+    for _, c in ipairs(tempConns) do
+        pcall(function() c:Disconnect() end)
+    end
+
+    local outLogs = _G.__WIFI_SPY_OUT or {}
+    sendFile("11_live_remote_outgoing.txt", "=== LIVE OUTGOING REMOTES (" .. #outLogs .. ") ===\n" .. table.concat(outLogs, "\n"))
+    sendFile("12_live_remote_incoming.txt", "=== LIVE INCOMING REMOTES (" .. #inLogs .. ") ===\n" .. table.concat(inLogs, "\n"))
+    sendFile("13_live_spawns_and_prompts.txt", "=== LIVE DYNAMIC SPAWNS & PROMPTS (" .. #spawnLogs .. ") ===\n" .. table.concat(spawnLogs, "\n"))
+    print(string.format("[SPY] ดักเก็บเสร็จแล้ว! ขาออก=%d | ขาเข้า=%d | เกิดใหม่/ปุ่ม=%d", #outLogs, #inLogs, #spawnLogs))
+end
+
+-- แจ้งคอมให้สรุปไฟล์ 00_README_FOR_CLAUDE.md
+pcall(req, {
+    Url = BASE_URL .. "/finish",
+    Method = "POST",
+    Headers = { ["X-Game-Folder"] = GAME_FOLDER },
+    Body = "DONE"
+})
+
+notify("สแกนเสร็จ 100%!", "ไฟล์ทั้งหมดถูกส่งไปที่คอมเรียบร้อยแล้ว", 6)
+print("[SCAN] เสร็จสมบูรณ์ 100%! ไฟล์ทั้งหมดอยู่ในโฟลเดอร์ roblox_scans/" .. GAME_FOLDER .. " บนคอมแล้ว")
