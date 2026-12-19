@@ -9,7 +9,7 @@ local ENABLE_DECOMPILE = true       -- true = ถอดโค้ดสคริ�
 local MAX_DECOMPILE = 250           -- จำนวนสคริปต์ของเกมสูงสุดที่จะถอดโค้ด
 
 -- โหมดดักเก็บตอนเล่นจริง (ถ้าไฟล์ 11-13 รอบก่อนครบแล้ว เปลี่ยนเป็น 0 ได้เลย)
-local SPY_SECONDS = 30              -- ระยะเวลาดักเก็บ (วินาที) | ใส่ 0 เพื่อข้าม
+local SPY_SECONDS = 60              -- ระยะเวลาดักเก็บ (วินาที) | ใส่ 0 เพื่อข้าม
 local SPY_OUTGOING_REMOTES = true   -- ดัก FireServer / InvokeServer
 local SPY_INCOMING_REMOTES = true   -- ดัก OnClientEvent
 local SPY_DYNAMIC_SPAWNS = true     -- ดักของเกิดใหม่และปุ่มที่กด
